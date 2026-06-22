@@ -11,6 +11,7 @@ import toast from 'react-hot-toast';
 import { useAuth } from '../hooks/useAuth';
 import { couponService } from '../services/couponService';
 import { supabase } from '../lib/supabase';
+import { calculateDiscounts } from '../utils/discountCalculator';
 
 export default function Checkout() {
   const navigate = useNavigate();
@@ -66,7 +67,6 @@ export default function Checkout() {
 
   // Estados de Cupones y Descuentos
   const [appliedCoupon, setAppliedCoupon] = useState(null);
-  const [discountValue, setDiscountValue] = useState(0);
   const [validationMessage, setValidationMessage] = useState("");
   const [isValidating, setIsValidating] = useState(false);
   const [availableCoupons, setAvailableCoupons] = useState([]);
@@ -120,10 +120,11 @@ export default function Checkout() {
   }, []);
 
   // Validación de cupones en tiempo real con 500ms de de-bounce
+  const hasWelcomeDiscount = profile ? !!profile.descuento_bienvenida : false;
+
   useEffect(() => {
     if (!couponCode.trim()) {
       setAppliedCoupon(null);
-      setDiscountValue(0);
       setValidationMessage("");
       return;
     }
@@ -138,7 +139,6 @@ export default function Checkout() {
 
         if (!coupon) {
           setAppliedCoupon(null);
-          setDiscountValue(0);
           setValidationMessage("El cupón ingresado no existe.");
           setIsValidating(false);
           return;
@@ -146,7 +146,6 @@ export default function Checkout() {
 
         if (!coupon.activo) {
           setAppliedCoupon(null);
-          setDiscountValue(0);
           setValidationMessage("El cupón promocional no está activo.");
           setIsValidating(false);
           return;
@@ -155,7 +154,6 @@ export default function Checkout() {
         const today = new Date().toISOString().split('T')[0];
         if (today < coupon.fecha_inicio || today > coupon.fecha_fin) {
           setAppliedCoupon(null);
-          setDiscountValue(0);
           setValidationMessage("El cupón ingresado ha expirado.");
           setIsValidating(false);
           return;
@@ -163,7 +161,6 @@ export default function Checkout() {
 
         if (coupon.monto_minimo > 0 && cartSubtotal < coupon.monto_minimo) {
           setAppliedCoupon(null);
-          setDiscountValue(0);
           setValidationMessage(`Este cupón requiere una compra mínima de ₡${Number(coupon.monto_minimo).toLocaleString('es-CR')}.`);
           setIsValidating(false);
           return;
@@ -171,7 +168,6 @@ export default function Checkout() {
 
         if (coupon.solo_registrados && !user) {
           setAppliedCoupon(null);
-          setDiscountValue(0);
           setValidationMessage("Inicia sesión para utilizar este cupón.");
           setIsValidating(false);
           return;
@@ -181,7 +177,6 @@ export default function Checkout() {
           const alreadyUsed = await couponService.checkCouponUsage(user.id, coupon.codigo);
           if (alreadyUsed) {
             setAppliedCoupon(null);
-            setDiscountValue(0);
             setValidationMessage("No puedes volver a utilizar este cupón.");
             setIsValidating(false);
             return;
@@ -190,19 +185,17 @@ export default function Checkout() {
 
         // Cupón válido
         setAppliedCoupon(coupon);
-        let disc = 0;
-        if (coupon.tipo_descuento === 'porcentaje') {
-          disc = Math.round((Number(coupon.valor_descuento) / 100) * cartSubtotal);
-        } else if (coupon.tipo_descuento === 'monto_fijo') {
-          disc = Number(coupon.valor_descuento);
+
+        // Evaluar si se aplicaría o no por ser menor que el descuento de bienvenida
+        const testDiscounts = calculateDiscounts(cartSubtotal, hasWelcomeDiscount, coupon);
+        if (hasWelcomeDiscount && testDiscounts.appliedWelcome) {
+          setValidationMessage("✓ Cupón válido (Se aplica descuento de bienvenida por ser mayor)");
+        } else {
+          setValidationMessage("✓ Cupón válido");
         }
-        disc = Math.min(disc, cartSubtotal);
-        setDiscountValue(disc);
-        setValidationMessage("✓ Cupón válido");
       } catch (err) {
         console.error("Error al validar cupón:", err);
         setAppliedCoupon(null);
-        setDiscountValue(0);
         setValidationMessage("No fue posible validar el cupón en este momento.");
       } finally {
         setIsValidating(false);
@@ -210,7 +203,7 @@ export default function Checkout() {
     }, 500);
 
     return () => clearTimeout(delayDebounceFn);
-  }, [couponCode, cartSubtotal, user]);
+  }, [couponCode, cartSubtotal, user, profile]);
 
   // Escuchar cambio en método de entrega para actualizar costo de envío
   useEffect(() => {
@@ -273,6 +266,8 @@ export default function Checkout() {
         exacta: form.direccionExacta
       } : null;
 
+      const discounts = calculateDiscounts(cartSubtotal, hasWelcomeDiscount, appliedCoupon);
+
       const orderData = {
         usuario_id: user?.id || null,
         customerName: form.nombreCompleto,
@@ -291,9 +286,9 @@ export default function Checkout() {
           detallesPersonalizacion: item.customDetails || null
         })),
         subtotal: cartSubtotal,
-        discount: discountValue,
+        discount: discounts.totalDiscount,
         shipping: shippingCost,
-        total: Math.max(0, cartSubtotal + shippingCost - discountValue),
+        total: Math.max(0, cartSubtotal + shippingCost - discounts.totalDiscount),
         couponCode: appliedCoupon ? appliedCoupon.codigo : null
       };
 
@@ -325,7 +320,8 @@ export default function Checkout() {
     }
   };
 
-  const finalTotal = Math.max(0, cartSubtotal + shippingCost - discountValue);
+  const discounts = calculateDiscounts(cartSubtotal, hasWelcomeDiscount, appliedCoupon);
+  const finalTotal = Math.max(0, cartSubtotal + shippingCost - discounts.totalDiscount);
 
   return (
     <motion.div
@@ -563,6 +559,31 @@ export default function Checkout() {
         {/* Columna Derecha: Resumen del Pedido (2 de 5) */}
         <div className="lg:col-span-2 space-y-6">
 
+          {/* Tarjeta de Beneficio de Bienvenida */}
+          <AnimatePresence>
+            {hasWelcomeDiscount && (
+              <motion.div
+                initial={{ opacity: 0, y: -10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -10 }}
+                className="bg-gradient-to-r from-[#FFE7F0]/50 to-[#FFE7F0]/30 border border-[#F7C6D8] p-5 rounded-3xl shadow-sm text-center"
+              >
+                <div className="text-2xl mb-2">🎉</div>
+                <h3 className="font-serif font-bold text-base text-[#FF4F8B] mb-1">
+                  Beneficio de Bienvenida
+                </h3>
+                <p className="text-xs text-gray-500 font-sans leading-relaxed">
+                  Como nuevo cliente recibes un <strong>10% de descuento</strong> automático en tu primera compra.
+                </p>
+                {appliedCoupon && discounts.appliedCouponActive && (
+                  <p className="text-[10px] text-gray-400 font-sans mt-2 italic">
+                    (Se ha aplicado un cupón de mayor beneficio en su lugar. ¡Conservas tu descuento de bienvenida para la próxima compra!)
+                  </p>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           {/* Card Resumen */}
           <div className="bg-white border border-[#FFE7F0] p-6 md:p-8 rounded-3xl shadow-sm">
             <h2 className="font-serif font-bold text-xl text-[#4A4A4A] mb-6 border-b border-[#FFE7F0] pb-2">
@@ -651,15 +672,29 @@ export default function Checkout() {
               </div>
               
               <AnimatePresence>
-                {discountValue > 0 && (
+                {discounts.welcomeDiscount > 0 && (
                   <motion.div
                     initial={{ opacity: 0, height: 0 }}
                     animate={{ opacity: 1, height: "auto" }}
                     exit={{ opacity: 0, height: 0 }}
                     className="flex justify-between text-[#FF4F8B] font-semibold overflow-hidden"
                   >
-                    <span>Descuento ({appliedCoupon?.codigo})</span>
-                    <span>-{formatCurrency(discountValue)}</span>
+                    <span>Descuento Bienvenida (-10%)</span>
+                    <span>-{formatCurrency(discounts.welcomeDiscount)}</span>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              <AnimatePresence>
+                {discounts.couponDiscount > 0 && (
+                  <motion.div
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: "auto" }}
+                    exit={{ opacity: 0, height: 0 }}
+                    className="flex justify-between text-[#FF4F8B] font-semibold overflow-hidden"
+                  >
+                    <span>Descuento Cupón ({appliedCoupon?.codigo})</span>
+                    <span>-{formatCurrency(discounts.couponDiscount)}</span>
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -676,6 +711,12 @@ export default function Checkout() {
                 <span className="text-[#FF4F8B] text-lg">{formatCurrency(finalTotal)}</span>
               </div>
             </div>
+
+            {discounts.welcomeDiscount > 0 && (
+              <div className="mt-4 p-3 bg-[#FFE7F0]/40 border border-[#F7C6D8] rounded-2xl text-center text-xs font-semibold text-[#FF4F8B] flex items-center justify-center gap-2">
+                <span>🎉 Descuento de bienvenida aplicado automáticamente</span>
+              </div>
+            )}
 
             {/* Botón de Enviar Formulario */}
             <Button

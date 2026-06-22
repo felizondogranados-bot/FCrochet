@@ -1,5 +1,6 @@
 import { supabase } from '../lib/supabase';
 import { couponService } from './couponService';
+import { calculateDiscounts } from '../utils/discountCalculator';
 
 /**
  * Servicio de órdenes/pedidos integrado con la base de datos de Supabase.
@@ -15,14 +16,34 @@ export const orderService = {
     let createdPedidoId = null;
     let appliedCouponId = null;
     let calculatedDiscount = 0;
+    let hasWelcomeDiscount = false;
+    let shouldReserveCoupon = false;
 
-    // --- 1. VALIDACIÓN DE SEGURIDAD CRÍTICA DEL CUPÓN (Módulo de Seguridad) ---
+    // --- 1. CONSULTAR PERFIL DEL CLIENTE PARA DESCUENTO DE BIENVENIDA ---
+    if (orderData.usuario_id) {
+      try {
+        const { data: profileData, error: profileError } = await supabase
+          .from('perfiles')
+          .select('descuento_bienvenida')
+          .eq('id', orderData.usuario_id)
+          .single();
+
+        if (!profileError && profileData) {
+          hasWelcomeDiscount = !!profileData.descuento_bienvenida;
+        }
+      } catch (err) {
+        console.error("Error al consultar descuento de bienvenida en el perfil:", err);
+      }
+    }
+
+    let coupon = null;
+    // --- 2. VALIDACIÓN DE SEGURIDAD CRÍTICA DEL CUPÓN (Módulo de Seguridad) ---
     if (orderData.couponCode) {
       try {
         const cleanCode = orderData.couponCode.trim().toUpperCase();
         
         // Consultar el cupón directamente en Supabase (select seguro)
-        const { data: coupon, error: couponError } = await supabase
+        const { data, error: couponError } = await supabase
           .from('cupones')
           .select('id, codigo, descripcion, tipo_descuento, valor_descuento, monto_minimo, una_vez_por_cliente, solo_registrados, fecha_inicio, fecha_fin, activo')
           .eq('codigo', cleanCode)
@@ -33,6 +54,8 @@ export const orderService = {
           console.error("Error al consultar cupón en BD:", couponError);
           return { success: false, error: "No fue posible validar el cupón en este momento." };
         }
+
+        coupon = data;
 
         if (!coupon) {
           return { success: false, error: "El cupón ingresado no existe." };
@@ -69,15 +92,6 @@ export const orderService = {
           }
         }
 
-        // Recalcular descuento de forma segura
-        if (coupon.tipo_descuento === 'porcentaje') {
-          calculatedDiscount = Math.round((Number(coupon.valor_descuento) / 100) * orderData.subtotal);
-        } else if (coupon.tipo_descuento === 'monto_fijo') {
-          calculatedDiscount = Number(coupon.valor_descuento);
-        }
-
-        // El descuento no puede superar el subtotal
-        calculatedDiscount = Math.min(calculatedDiscount, orderData.subtotal);
         appliedCouponId = coupon.id;
 
       } catch (err) {
@@ -86,8 +100,14 @@ export const orderService = {
       }
     }
 
-    // --- 2. RESERVAR USO MEDIANTE RPC (Antes de crear pedido) ---
-    if (appliedCouponId) {
+    // --- 3. RECALCULAR DESCUENTO CENTRALIZADO ---
+    const discountBreakdown = calculateDiscounts(orderData.subtotal, hasWelcomeDiscount, coupon);
+    calculatedDiscount = discountBreakdown.totalDiscount;
+
+    // --- 4. RESERVAR USO MEDIANTE RPC (Antes de crear pedido) ---
+    // SOLO si el cupón realmente se aplicó según la lógica de negocio centralizada (y no fue anulado por la bienvenida)
+    shouldReserveCoupon = !!(appliedCouponId && discountBreakdown.appliedCouponActive);
+    if (shouldReserveCoupon) {
       try {
         const incrementSuccess = await couponService.incrementCouponUses(appliedCouponId);
         if (!incrementSuccess) {
@@ -103,7 +123,7 @@ export const orderService = {
     const shipping = orderData.shipping || 0;
     const finalTotal = orderData.subtotal + shipping - calculatedDiscount;
 
-    // 1. Mapeo exacto de las columnas reales de la tabla 'pedidos'
+    // Mapeo exacto de las columnas reales de la tabla 'pedidos'
     const payload = {
       nombre_cliente: orderData.customerName,
       telefono: orderData.phone,
@@ -119,13 +139,14 @@ export const orderService = {
       total: finalTotal, // Guardar total recalculado de forma segura
       estado: "Pendiente",
       usuario_id: orderData.usuario_id,
-      codigo_cupon: orderData.couponCode ? orderData.couponCode.trim().toUpperCase() : null // Registrar código de cupón
+      codigo_cupon: shouldReserveCoupon ? orderData.couponCode.trim().toUpperCase() : null, // Registrar código de cupón únicamente si se aplicó
+      descuento_bienvenida_aplicado: discountBreakdown.appliedWelcome // Registrar si se aplicó el beneficio de bienvenida
     };
 
     console.log("Insertando Pedido en Supabase", payload);
 
     try {
-      // --- 3. CREAR PEDIDO ---
+      // --- 5. CREAR PEDIDO ---
       const { data: pedidoData, error: pedidoError } = await supabase
         .from('pedidos')
         .insert(payload)
@@ -134,8 +155,8 @@ export const orderService = {
 
       if (pedidoError) {
         console.error("Error al insertar pedido:", pedidoError);
-        // Deshacer reserva del cupón
-        if (appliedCouponId) {
+        // Deshacer reserva del cupón si se reservó
+        if (shouldReserveCoupon) {
           await couponService.decrementCouponUses(appliedCouponId).catch(() => {});
         }
         return { success: false, error: `Error al crear el pedido: ${pedidoError.message}` };
@@ -144,7 +165,7 @@ export const orderService = {
       createdPedidoId = pedidoData.id;
       console.log("Pedido insertado con ID", createdPedidoId);
 
-      // --- 4. REGISTRAR DETALLES ---
+      // --- 6. REGISTRAR DETALLES ---
       const detalles = orderData.items.map(item => ({
         pedido_id: createdPedidoId,
         producto_id: item.id,
@@ -163,13 +184,25 @@ export const orderService = {
         // Rollback completo
         console.log("Aplicando rollback: eliminando pedido", createdPedidoId);
         await supabase.from('pedidos').delete().eq('id', createdPedidoId).catch(() => {});
-        if (appliedCouponId) {
+        if (shouldReserveCoupon) {
           await couponService.decrementCouponUses(appliedCouponId).catch(() => {});
         }
         return { success: false, error: `Error al registrar los detalles: ${detallesError.message}` };
       }
 
-      // --- 5. FINALIZAR COMPRA ---
+      // --- 7. CONSUMIR EL BENEFICIO DE BIENVENIDA SI SE APLICÓ ---
+      if (hasWelcomeDiscount && discountBreakdown.appliedWelcome) {
+        const { error: profileUpdateError } = await supabase
+          .from('perfiles')
+          .update({ descuento_bienvenida: false })
+          .eq('id', orderData.usuario_id);
+
+        if (profileUpdateError) {
+          console.error("Error al desactivar el descuento de bienvenida en el perfil:", profileUpdateError);
+        }
+      }
+
+      // --- 8. FINALIZAR COMPRA ---
       return {
         success: true,
         orderId: createdPedidoId
@@ -181,7 +214,7 @@ export const orderService = {
         await supabase.from('detalle_pedido').delete().eq('pedido_id', createdPedidoId).catch(() => {});
         await supabase.from('pedidos').delete().eq('id', createdPedidoId).catch(() => {});
       }
-      if (appliedCouponId) {
+      if (shouldReserveCoupon) {
         await couponService.decrementCouponUses(appliedCouponId).catch(() => {});
       }
       return { success: false, error: `Ocurrió un error inesperado al procesar la compra: ${err.message}` };
