@@ -1,0 +1,247 @@
+import { supabase } from '../lib/supabase';
+import { couponService } from './couponService';
+
+/**
+ * Servicio de órdenes/pedidos integrado con la base de datos de Supabase.
+ * Utiliza única y exclusivamente las columnas reales del esquema actual.
+ */
+export const orderService = {
+  /**
+   * Registra un nuevo pedido en Supabase con rollback en caso de falla.
+   * @param {Object} orderData - Datos completos de la orden
+   * @returns {Promise<Object>} Resultado de la creación con el ID generado
+   */
+  createOrder: async (orderData) => {
+    let createdPedidoId = null;
+    let appliedCouponId = null;
+    let calculatedDiscount = 0;
+
+    // --- VALIDACIÓN DE SEGURIDAD CRÍTICA DEL CUPÓN (Módulo de Seguridad) ---
+    if (orderData.couponCode) {
+      try {
+        const cleanCode = orderData.couponCode.trim().toUpperCase();
+        
+        // Consultar el cupón directamente en Supabase (select seguro por CLS)
+        const { data: coupon, error: couponError } = await supabase
+          .from('cupones')
+          .select('id, codigo, descripcion, tipo_descuento, valor_descuento, monto_minimo, una_vez_por_cliente, solo_registrados, fecha_inicio, fecha_fin, activo')
+          .eq('codigo', cleanCode)
+          .eq('eliminado', false)
+          .maybeSingle();
+
+        if (couponError) {
+          console.error("Error al consultar cupón en BD:", couponError);
+          return { success: false, error: "No fue posible validar el cupón en este momento." };
+        }
+
+        if (!coupon) {
+          return { success: false, error: "El cupón ingresado no existe." };
+        }
+
+        if (!coupon.activo) {
+          return { success: false, error: "El cupón promocional no está activo." };
+        }
+
+        // Validar vigencia de fechas
+        const today = new Date().toISOString().split('T')[0];
+        if (today < coupon.fecha_inicio || today > coupon.fecha_fin) {
+          return { success: false, error: "El cupón ingresado ha expirado." };
+        }
+
+        // Validar monto mínimo (Módulo Extra 1)
+        if (coupon.monto_minimo > 0 && orderData.subtotal < coupon.monto_minimo) {
+          return { 
+            success: false, 
+            error: `Este cupón requiere una compra mínima de ₡${Number(coupon.monto_minimo).toLocaleString('es-CR')}.` 
+          };
+        }
+
+        // Validar solo registrados (Módulo Extra 3)
+        if (coupon.solo_registrados && !orderData.usuario_id) {
+          return { success: false, error: "Inicia sesión para utilizar este cupón." };
+        }
+
+        // Validar uso único por cliente (Módulo Extra 2)
+        if (coupon.una_vez_por_cliente && orderData.usuario_id) {
+          const alreadyUsed = await couponService.checkCouponUsage(orderData.usuario_id, coupon.codigo);
+          if (alreadyUsed) {
+            return { success: false, error: "No puedes volver a utilizar este cupón." };
+          }
+        }
+
+        // Recalcular descuento de forma segura
+        if (coupon.tipo_descuento === 'porcentaje') {
+          calculatedDiscount = Math.round((Number(coupon.valor_descuento) / 100) * orderData.subtotal);
+        } else if (coupon.tipo_descuento === 'monto_fijo') {
+          calculatedDiscount = Number(coupon.valor_descuento);
+        }
+
+        // El descuento no puede superar el subtotal
+        calculatedDiscount = Math.min(calculatedDiscount, orderData.subtotal);
+        appliedCouponId = coupon.id;
+
+      } catch (err) {
+        console.error("Excepción validando cupón:", err);
+        return { success: false, error: "Ocurrió un error al procesar el cupón de descuento." };
+      }
+    }
+
+    // Calcular el total final recalculado de forma segura en backend/servicio
+    const shipping = orderData.shipping || 0;
+    const finalTotal = orderData.subtotal + shipping - calculatedDiscount;
+
+    // 1. Mapeo exacto de las columnas reales de la tabla 'pedidos'
+    const payload = {
+      nombre_cliente: orderData.customerName,
+      telefono: orderData.phone,
+      email: orderData.email,
+      fecha_entrega: orderData.deliveryDate,
+      franja_horaria: orderData.deliverySlot,
+      metodo_entrega: orderData.deliveryMethod,
+      direccion: orderData.address, // Objeto JSON { provincia, canton, distrito, exacta } o null
+      observaciones: orderData.notes,
+      subtotal: orderData.subtotal,
+      descuento: calculatedDiscount, // Guardar descuento calculado de forma segura
+      envio: shipping,
+      total: finalTotal, // Guardar total recalculado de forma segura
+      estado: "Pendiente",
+      usuario_id: orderData.usuario_id,
+      codigo_cupon: orderData.couponCode ? orderData.couponCode.trim().toUpperCase() : null // Registrar código de cupón
+    };
+
+    console.log("Insertando Pedido en Supabase", payload);
+
+    try {
+      const { data: pedidoData, error: pedidoError } = await supabase
+        .from('pedidos')
+        .insert(payload)
+        .select()
+        .single();
+
+      if (pedidoError) {
+        console.error("Error al insertar pedido:", pedidoError);
+        return { success: false, error: pedidoError.message };
+      }
+
+      createdPedidoId = pedidoData.id;
+      console.log("Pedido insertado con ID", createdPedidoId);
+
+      // 2. Insertar cada producto del carrito en 'detalle_pedido'
+      const detalles = orderData.items.map(item => ({
+        pedido_id: createdPedidoId,
+        producto_id: item.id,
+        cantidad: item.cantidad,
+        precio_unitario: item.precio,
+        subtotal: item.precio * item.cantidad,
+        personalizacion: item.detallesPersonalizacion || null
+      }));
+
+      const { error: detallesError } = await supabase
+        .from('detalle_pedido')
+        .insert(detalles);
+
+      if (detallesError) {
+        console.error("Error al insertar detalles de pedido:", detallesError);
+        console.log("Aplicando rollback: eliminando pedido", createdPedidoId);
+        await supabase.from('pedidos').delete().eq('id', createdPedidoId);
+        return { success: false, error: detallesError.message };
+      }
+
+      // 3. Incrementar los usos del cupón de forma segura si corresponde (Módulo Extra - RLS)
+      if (appliedCouponId) {
+        const incrementSuccess = await couponService.incrementCouponUses(appliedCouponId);
+        if (!incrementSuccess) {
+          console.log("Rollback: El cupón se agotó durante el proceso. Cancelando pedido", createdPedidoId);
+          await supabase.from('detalle_pedido').delete().eq('pedido_id', createdPedidoId).catch(() => {});
+          await supabase.from('pedidos').delete().eq('id', createdPedidoId).catch(() => {});
+          return { success: false, error: "El cupón se ha agotado en este momento." };
+        }
+      }
+
+      return {
+        success: true,
+        orderId: createdPedidoId
+      };
+    } catch (err) {
+      console.error("Excepción en creación del pedido:", err);
+      if (createdPedidoId) {
+        await supabase.from('detalle_pedido').delete().eq('pedido_id', createdPedidoId).catch(() => {});
+        await supabase.from('pedidos').delete().eq('id', createdPedidoId).catch(() => {});
+      }
+      return { success: false, error: err.message };
+    }
+  },
+
+  /**
+   * Obtiene los pedidos del usuario actual incluyendo detalles.
+   * @param {string} userId - ID del usuario autenticado
+   * @returns {Promise<Array>} Lista de pedidos con detalles
+   */
+  getUserOrders: async (userId) => {
+    try {
+      const { data, error } = await supabase
+        .from('pedidos')
+        .select('*, detalle_pedido(*)')
+        .eq('usuario_id', userId)
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        console.error("Error Supabase", error);
+        return [];
+      }
+      return data || [];
+    } catch (err) {
+      console.error("Excepción en getUserOrders:", err);
+      return [];
+    }
+  },
+
+  /**
+   * Obtiene todos los pedidos registrados en el sistema (solo Administrador).
+   * @returns {Promise<Array>} Lista completa de pedidos
+   */
+  getAllOrders: async () => {
+    try {
+      const { data, error } = await supabase
+        .from('pedidos')
+        .select('*, detalle_pedido(*)')
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        console.error("Error Supabase", error);
+        return [];
+      }
+      return data || [];
+    } catch (err) {
+      console.error("Excepción en getAllOrders:", err);
+      return [];
+    }
+  },
+
+  /**
+   * Actualiza el estado de un pedido (solo Administrador).
+   * @param {string} orderId - ID del pedido
+   * @param {string} newStatus - Nuevo estado del pedido
+   * @returns {Promise<Object>} Resultado de la actualización
+   */
+  updateOrderStatus: async (orderId, newStatus) => {
+    try {
+      const { data, error } = await supabase
+        .from('pedidos')
+        .update({ estado: newStatus })
+        .eq('id', orderId)
+        .select();
+
+      if (error) {
+        console.error("Error Supabase", error);
+        return { success: false, error: error.message };
+      }
+      return { success: true, data };
+    } catch (err) {
+      console.error("Excepción en updateOrderStatus:", err);
+      return { success: false, error: err.message };
+    }
+  }
+};
+
+export default orderService;

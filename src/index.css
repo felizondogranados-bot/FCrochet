@@ -1,0 +1,59 @@
+@import "tailwindcss";
+
+@theme {
+  --color-brand-primary: #FF4F8B;
+  --color-brand-secondary: #F7C6D8;
+  --color-brand-tertiary: #FF8A3D;
+  --color-brand-light: #FFE7F0;
+  --color-brand-bg: #FFFDFD;
+  --color-brand-text-primary: #4A4A4A;
+  --color-brand-text-secondary: #6B6B6B;
+  
+  --font-serif: "Playfair Display", Georgia, serif;
+  --font-sans: "Poppins", system-ui, sans-serif;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    color: var(--color-brand-text-primary);
+    background-color: var(--color-brand-bg);
+    overflow-x: hidden;
+  }
+  
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-serif);
+    color: var(--color-brand-text-primary);
+  }
+}
+
+/* Custom scrollbar for premium aesthetic */
+::-webkit-scrollbar {
+  width: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #FFFDFD;
+}
+::-webkit-scrollbar-thumb {
+  background: #F7C6D8;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #FF4F8B;
+}
+
+/* Base fade-in Utility classes for animations */
+.fade-in {
+  animation: fadeIn 0.8s ease-out forwards;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
