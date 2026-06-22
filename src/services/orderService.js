@@ -16,12 +16,12 @@ export const orderService = {
     let appliedCouponId = null;
     let calculatedDiscount = 0;
 
-    // --- VALIDACIÓN DE SEGURIDAD CRÍTICA DEL CUPÓN (Módulo de Seguridad) ---
+    // --- 1. VALIDACIÓN DE SEGURIDAD CRÍTICA DEL CUPÓN (Módulo de Seguridad) ---
     if (orderData.couponCode) {
       try {
         const cleanCode = orderData.couponCode.trim().toUpperCase();
         
-        // Consultar el cupón directamente en Supabase (select seguro por CLS)
+        // Consultar el cupón directamente en Supabase (select seguro)
         const { data: coupon, error: couponError } = await supabase
           .from('cupones')
           .select('id, codigo, descripcion, tipo_descuento, valor_descuento, monto_minimo, una_vez_por_cliente, solo_registrados, fecha_inicio, fecha_fin, activo')
@@ -86,6 +86,19 @@ export const orderService = {
       }
     }
 
+    // --- 2. RESERVAR USO MEDIANTE RPC (Antes de crear pedido) ---
+    if (appliedCouponId) {
+      try {
+        const incrementSuccess = await couponService.incrementCouponUses(appliedCouponId);
+        if (!incrementSuccess) {
+          return { success: false, error: "El cupón se ha agotado en este momento." };
+        }
+      } catch (err) {
+        console.error("Error al reservar el cupón:", err);
+        return { success: false, error: "No fue posible aplicar el cupón en este momento." };
+      }
+    }
+
     // Calcular el total final recalculado de forma segura en backend/servicio
     const shipping = orderData.shipping || 0;
     const finalTotal = orderData.subtotal + shipping - calculatedDiscount;
@@ -112,6 +125,7 @@ export const orderService = {
     console.log("Insertando Pedido en Supabase", payload);
 
     try {
+      // --- 3. CREAR PEDIDO ---
       const { data: pedidoData, error: pedidoError } = await supabase
         .from('pedidos')
         .insert(payload)
@@ -120,13 +134,17 @@ export const orderService = {
 
       if (pedidoError) {
         console.error("Error al insertar pedido:", pedidoError);
-        return { success: false, error: pedidoError.message };
+        // Deshacer reserva del cupón
+        if (appliedCouponId) {
+          await couponService.decrementCouponUses(appliedCouponId).catch(() => {});
+        }
+        return { success: false, error: `Error al crear el pedido: ${pedidoError.message}` };
       }
 
       createdPedidoId = pedidoData.id;
       console.log("Pedido insertado con ID", createdPedidoId);
 
-      // 2. Insertar cada producto del carrito en 'detalle_pedido'
+      // --- 4. REGISTRAR DETALLES ---
       const detalles = orderData.items.map(item => ({
         pedido_id: createdPedidoId,
         producto_id: item.id,
@@ -142,33 +160,31 @@ export const orderService = {
 
       if (detallesError) {
         console.error("Error al insertar detalles de pedido:", detallesError);
+        // Rollback completo
         console.log("Aplicando rollback: eliminando pedido", createdPedidoId);
-        await supabase.from('pedidos').delete().eq('id', createdPedidoId);
-        return { success: false, error: detallesError.message };
-      }
-
-      // 3. Incrementar los usos del cupón de forma segura si corresponde (Módulo Extra - RLS)
-      if (appliedCouponId) {
-        const incrementSuccess = await couponService.incrementCouponUses(appliedCouponId);
-        if (!incrementSuccess) {
-          console.log("Rollback: El cupón se agotó durante el proceso. Cancelando pedido", createdPedidoId);
-          await supabase.from('detalle_pedido').delete().eq('pedido_id', createdPedidoId).catch(() => {});
-          await supabase.from('pedidos').delete().eq('id', createdPedidoId).catch(() => {});
-          return { success: false, error: "El cupón se ha agotado en este momento." };
+        await supabase.from('pedidos').delete().eq('id', createdPedidoId).catch(() => {});
+        if (appliedCouponId) {
+          await couponService.decrementCouponUses(appliedCouponId).catch(() => {});
         }
+        return { success: false, error: `Error al registrar los detalles: ${detallesError.message}` };
       }
 
+      // --- 5. FINALIZAR COMPRA ---
       return {
         success: true,
         orderId: createdPedidoId
       };
     } catch (err) {
       console.error("Excepción en creación del pedido:", err);
+      // Rollback completo ante excepciones
       if (createdPedidoId) {
         await supabase.from('detalle_pedido').delete().eq('pedido_id', createdPedidoId).catch(() => {});
         await supabase.from('pedidos').delete().eq('id', createdPedidoId).catch(() => {});
       }
-      return { success: false, error: err.message };
+      if (appliedCouponId) {
+        await couponService.decrementCouponUses(appliedCouponId).catch(() => {});
+      }
+      return { success: false, error: `Ocurrió un error inesperado al procesar la compra: ${err.message}` };
     }
   },
 

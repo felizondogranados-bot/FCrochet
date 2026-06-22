@@ -110,6 +110,36 @@ export const couponService = {
   },
 
   /**
+   * Decrementa los usos de un cupón (libera reserva).
+   * Llama a la función RPC 'decrement_coupon_uses'.
+   */
+  decrementCouponUses: async (couponId) => {
+    try {
+      const { error } = await supabase.rpc('decrement_coupon_uses', { coupon_id: couponId });
+      if (error) {
+        console.warn("RPC 'decrement_coupon_uses' no disponible, ejecutando actualización clásica:", error.message);
+        // Fallback clásico
+        const { data: coupon, error: getError } = await supabase
+          .from('cupones')
+          .select('usos_actuales')
+          .eq('id', couponId)
+          .single();
+        if (getError) throw getError;
+        
+        const { error: updateError } = await supabase
+          .from('cupones')
+          .update({ usos_actuales: Math.max(0, (coupon.usos_actuales || 0) - 1) })
+          .eq('id', couponId);
+        if (updateError) throw updateError;
+      }
+      return true;
+    } catch (error) {
+      console.error("Error en couponService.decrementCouponUses:", error);
+      return false;
+    }
+  },
+
+  /**
    * Crea un nuevo cupón en Supabase.
    */
   createCoupon: async (couponData) => {

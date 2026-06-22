@@ -33,14 +33,14 @@ ALTER TABLE public.pedidos ADD COLUMN IF NOT EXISTS codigo_cupon TEXT;
 -- 3. Habilitar Row Level Security (RLS)
 ALTER TABLE public.cupones ENABLE ROW LEVEL SECURITY;
 
--- 4. Habilitar Column-Level Security (CLS) - Lectura Limitada para Clientes
--- Revocar accesos generales de seleccion de la tabla a anon y authenticated
-REVOKE SELECT ON public.cupones FROM anon, authenticated;
+-- 4. Conceder permisos de seleccion y operacion generales en la tabla a anon y authenticated (sin CLS)
+GRANT SELECT ON public.cupones TO anon, authenticated;
 
--- Conceder SELECT solo a las columnas publicas/seguras
-GRANT SELECT (id, codigo, descripcion, tipo_descuento, valor_descuento, monto_minimo, una_vez_por_cliente, solo_registrados, fecha_inicio, fecha_fin, activo, eliminado) ON public.cupones TO anon, authenticated;
+-- 5. Crear politicas de RLS para lectura y escritura
+DROP POLICY IF EXISTS "Permitir lectura publica de cupones" ON public.cupones;
+CREATE POLICY "Permitir lectura publica de cupones" ON public.cupones
+  FOR SELECT USING (eliminado = false);
 
--- 5. Crear politica de escritura para administradores
 DROP POLICY IF EXISTS "Permitir escritura solo a administradores" ON public.cupones;
 CREATE POLICY "Permitir escritura solo a administradores" ON public.cupones
   FOR ALL USING (
@@ -86,5 +86,18 @@ BEGIN
     AND eliminado = false;
     
   RETURN FOUND; -- Retorna true si se incremento el uso, false si estaba agotado o inactivo
+END;
+$$;
+
+-- 8. Funcion segura para liberar la reserva del cupón si la compra posterior falla
+CREATE OR REPLACE FUNCTION public.decrement_coupon_uses(coupon_id UUID)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+BEGIN
+  UPDATE public.cupones
+  SET usos_actuales = GREATEST(0, usos_actuales - 1)
+  WHERE id = coupon_id;
 END;
 $$;
